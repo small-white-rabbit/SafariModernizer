@@ -7,6 +7,15 @@ endif
 ARCHS = arm64 arm64e
 INSTALL_TARGET_PROCESSES = MobileSafari SafariViewService
 
+# Do not declare a compile-time Objective-C class in Tweak.x. On iOS 15 with
+# an arm64e slice, the open-source ld64 leaves the isa/superclass pointers in
+# __objc_data unsigned, so libobjc's readClass() fails the ptrauth check and
+# the host app dies before main() (issue #1). SMCSSHandler is created at
+# runtime with objc_allocateClassPair() instead. See the comment in Tweak.x.
+ifneq ($(shell grep -c '^[[:space:]]*@implementation' Tweak.x),0)
+$(error SafariModernizer: Tweak.x must not declare an Objective-C class with @implementation; use a runtime-created class instead.)
+endif
+
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SafariModernizer

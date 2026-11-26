@@ -34,6 +34,8 @@ Download the package for your jailbreak from the [Releases](../../releases) page
 
 Open the file with your package manager (Sileo, Zebra or Filza), install it, then respring.
 
+If Safari crashed immediately on launch after installing on Dopamine roothide with iOS 15, use 1.0.2 or newer — that release fixes the startup crash.
+
 ## Using it
 
 It works automatically; there's nothing to set up.

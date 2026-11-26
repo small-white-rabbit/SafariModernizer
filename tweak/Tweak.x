@@ -9,6 +9,29 @@
 //  4. Identifies as Safari 18.6 so sites send their modern pages.
 //  5. Adds a log panel: hold two fingers on a page for 2 seconds, or add
 //     #smdebug to the address, to see errors and per-site settings.
+//
+// ---------------------------------------------------------------------------
+// IMPORTANT — do NOT add a compile-time Objective-C class to this file.
+//
+// On iOS 15 (legacy arm64e ABI) under Dopamine roothide, the open-source ld64
+// used by Theos writes the isa/superclass pointers of every statically defined
+// ObjC class in __DATA,__objc_data as PLAIN rebases, without the pointer
+// authentication that Apple's linker emits (auth div=0x6AE1 for isa,
+// auth div=0xB5AB for superclass, key 2). While dyld maps the tweak dylib,
+// libobjc's readClass() authenticates those two pointers, fails the check and
+// MobileSafari dies with EXC_BAD_ACCESS / SIGBUS before main() is reached.
+// Issue #1 (iPhone 13 Pro, iOS 15.2, Dopamine roothide) shows
+//   x0 = OBJC_CLASS_$_SMCSSHandler
+//   x17 = 0xB5AB000120E4CA58   (0xB5AB diversity + superclass slot at x0+8)
+// at readClass(objc_class*, bool, bool) + 96.
+//
+// SMCSSHandler is therefore created at runtime with objc_allocateClassPair()
+// (see SMHandlerClass below) and its state lives in file-static variables.
+// A runtime-created class has no __objc_classlist entry, and libobjc signs its
+// isa/superclass itself, so readClass has nothing to authenticate. This keeps
+// the arm64e slice loadable on iOS 15 without patching the built binary or
+// changing the toolchain.
+// ---------------------------------------------------------------------------
 
 #import <WebKit/WebKit.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -28,7 +51,19 @@ static const NSUInteger kSMMaxBytes = 12 * 1024 * 1024;
 static NSString *const kSMUserAgent =
     @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1";
 
-#pragma mark - Fetch, cache, eval bridge
+#pragma mark - Handler state
+// File-static state replaces the ivars of SMCSSHandler. No ObjC class is
+// emitted into this image.
+static NSCache<NSString *, NSString *> *gCache;
+static NSMapTable<WKWebView *, NSMutableDictionary *> *gPages;   // freeze watchdog state per tab
+static NSMutableDictionary *gSettings;                           // {safe:{host:n}, reasons:{host:stage}, events:[...]}
+static NSString *gSettingsPath;
+static NSTimer *gWatchdog;
+static NSURLSession *gSession;
+static NSString *gDiskDir;
+static id gHandler;                                               // instance of the runtime-created SMCSSHandler
+
+#pragma mark - Fetch, cache, eval bridge helpers
 
 // Page-side helper calls this handler to:
 //   get  {kind, url}   -> {data} (cached rewrite) or {raw} (file text)
@@ -37,68 +72,6 @@ static NSString *const kSMUserAgent =
 // "eval" lets the module loader run rewritten module code on sites whose
 // Content Security Policy blocks eval/blob scripts. It only runs code in the
 // same page and frame that asked, which that page could already run itself.
-@interface SMCSSHandler : NSObject <WKScriptMessageHandlerWithReply>
-@property (nonatomic, strong) NSCache<NSString *, NSString *> *cache;
-@property (nonatomic, strong) NSMapTable<WKWebView *, NSMutableDictionary *> *pages;  // freeze watchdog state per tab
-@property (nonatomic, strong) NSMutableDictionary *settings;                        // {safe:{host:n}, reasons:{host:stage}, events:[...]}
-@property (nonatomic, copy) NSString *settingsPath;
-@property (nonatomic, strong) NSTimer *watchdog;
-@property (nonatomic, strong) NSURLSession *session;
-@property (nonatomic, copy) NSString *diskDir;
-+ (instancetype)shared;
-@end
-
-@implementation SMCSSHandler
-
-+ (instancetype)shared {
-    static SMCSSHandler *h;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ h = [SMCSSHandler new]; });
-    return h;
-}
-
-- (instancetype)init {
-    if ((self = [super init])) {
-        _cache = [NSCache new];
-        _cache.totalCostLimit = 80 * 1024 * 1024;
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.HTTPShouldSetCookies = NO;
-        cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-        cfg.timeoutIntervalForRequest = 25;
-        cfg.HTTPMaximumConnectionsPerHost = 8;
-        cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:30 * 1024 * 1024 diskCapacity:0 diskPath:nil];
-        _session = [NSURLSession sessionWithConfiguration:cfg];
-        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        if (caches) {
-            // Rewrites saved by older versions are not reused: bump kSMCacheVer
-            // whenever the CSS/JS rewriter changes its output.
-            static const int kSMCacheVer = 8;
-            for (int v = 1; v < kSMCacheVer; v++)
-                [[NSFileManager defaultManager] removeItemAtPath:[caches stringByAppendingPathComponent:[NSString stringWithFormat:@"SafariModernizer-v%d", v]] error:nil];
-            _diskDir = [caches stringByAppendingPathComponent:[NSString stringWithFormat:@"SafariModernizer-v%d", kSMCacheVer]];
-            [[NSFileManager defaultManager] createDirectoryAtPath:_diskDir withIntermediateDirectories:YES attributes:nil error:nil];
-            _settingsPath = [caches stringByAppendingPathComponent:@"SafariModernizer-settings.plist"];
-        }
-        NSDictionary *saved = _settingsPath ? [NSDictionary dictionaryWithContentsOfFile:_settingsPath] : nil;
-        // Settings v2: modes set automatically by 1.8.0 were often wrong
-        // (it lowered sites for freezes in the site's own code), so start fresh.
-        if ([saved[@"ver"] integerValue] != 2) saved = nil;
-        _settings = [NSMutableDictionary dictionary];
-        _settings[@"safe"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"safe"] ?: @{}];
-        _settings[@"reasons"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"reasons"] ?: @{}];
-        _settings[@"events"] = [NSMutableArray arrayWithArray:saved[@"events"] ?: @[]];
-        _settings[@"realUA"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"realUA"] ?: @{}];
-        _settings[@"ver"] = @2;
-        _pages = [NSMapTable weakToStrongObjectsMapTable];
-        __weak SMCSSHandler *weakSelf = self;
-        _watchdog = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { [weakSelf checkFrozen]; }];
-        // Coming back to Safari: page timers were paused, so don't count that as a freeze
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
-                                                      usingBlock:^(NSNotification *n) { [weakSelf resetBeats]; }];
-    }
-    return self;
-}
-
 static BOOL SMIsWebURL(NSURL *u) {
     NSString *s = u.scheme.lowercaseString;
     return u.host.length && ([s isEqualToString:@"https"] || [s isEqualToString:@"http"]);
@@ -112,30 +85,30 @@ static BOOL SMLooksImmutable(NSURL *u) {
     return [re numberOfMatchesInString:s options:0 range:NSMakeRange(0, s.length)] > 0;
 }
 
-- (NSString *)diskPathForKey:(NSString *)key {
-    if (!self.diskDir) return nil;
+static NSString *SMDiskPathForKey(NSString *key) {
+    if (!gDiskDir) return nil;
     NSData *d = [key dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char md[CC_SHA1_DIGEST_LENGTH];
     CC_SHA1(d.bytes, (CC_LONG)d.length, md);
     NSMutableString *hex = [NSMutableString string];
     for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", md[i]];
-    return [self.diskDir stringByAppendingPathComponent:hex];
+    return [gDiskDir stringByAppendingPathComponent:hex];
 }
 
-- (NSString *)cachedForKey:(NSString *)key url:(NSURL *)url {
-    NSString *v = [self.cache objectForKey:key];
+static NSString *SMCachedForKey(NSString *key, NSURL *url) {
+    NSString *v = [gCache objectForKey:key];
     if (v) return v;
     if (!SMLooksImmutable(url)) return nil;
-    NSString *path = [self diskPathForKey:key];
+    NSString *path = SMDiskPathForKey(key);
     v = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
-    if (v) [self.cache setObject:v forKey:key cost:v.length + 1];
+    if (v) [gCache setObject:v forKey:key cost:v.length + 1];
     return v;
 }
 
-- (void)store:(NSString *)value key:(NSString *)key url:(NSURL *)url {
-    [self.cache setObject:value forKey:key cost:value.length + 1];
+static void SMStore(NSString *value, NSString *key, NSURL *url) {
+    [gCache setObject:value forKey:key cost:value.length + 1];
     if (!SMLooksImmutable(url)) return;
-    NSString *path = [self diskPathForKey:key];
+    NSString *path = SMDiskPathForKey(key);
     if (!path) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -144,13 +117,13 @@ static BOOL SMLooksImmutable(NSURL *u) {
 
 #pragma mark Freeze watchdog
 
-- (void)saveSettings {
-    if (self.settingsPath) [self.settings writeToFile:self.settingsPath atomically:YES];
+static void SMSaveSettings(void) {
+    if (gSettingsPath) [gSettings writeToFile:gSettingsPath atomically:YES];
 }
 
-- (void)resetBeats {
+static void SMResetBeats(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    for (WKWebView *wv in self.pages.keyEnumerator) [self.pages objectForKey:wv][@"last"] = @(now);
+    for (WKWebView *wv in gPages.keyEnumerator) [gPages objectForKey:wv][@"last"] = @(now);
 }
 
 // A visible page whose heartbeat stopped for 12 s is frozen. Record what was
@@ -161,10 +134,10 @@ static BOOL SMIsSiteScript(NSString *stage) {
     return [stage hasPrefix:@"script "] || [stage hasPrefix:@"inline script"];
 }
 
-- (void)checkFrozen {
+static void SMCheckFrozen(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    for (WKWebView *wv in self.pages.keyEnumerator) {
-        NSMutableDictionary *p = [self.pages objectForKey:wv];
+    for (WKWebView *wv in gPages.keyEnumerator) {
+        NSMutableDictionary *p = [gPages objectForKey:wv];
         if ([p[@"bye"] boolValue] || ![p[@"visible"] boolValue] || [p[@"reported"] boolValue]) continue;
         if (now - [p[@"last"] doubleValue] < 12) continue;
         NSString *host = p[@"host"];
@@ -181,37 +154,43 @@ static BOOL SMIsSiteScript(NSString *stage) {
         NSString *lastDone = @"";
         if (p[@"lastDone"]) lastDone = [NSString stringWithFormat:@"%@, %.0f s before the page stopped", p[@"lastDone"], MAX(0, [p[@"last"] doubleValue] - [p[@"lastDoneAt"] doubleValue])];
 
-        NSMutableDictionary *safe = self.settings[@"safe"];
+        NSMutableDictionary *safe = gSettings[@"safe"];
         NSInteger level = [safe[host] integerValue];
         if (tweakStep && level < 3) {
             level += 1;
             safe[host] = @(level);
-            self.settings[@"reasons"][host] = stage;
+            gSettings[@"reasons"][host] = stage;
         }
-        NSMutableArray *events = self.settings[@"events"];
+        NSMutableArray *events = gSettings[@"events"];
         [events addObject:@{ @"host": host, @"stage": stage, @"lastDone": lastDone, @"level": @(level),
                              @"escalated": @(tweakStep), @"time": @(now) }];
         while (events.count > 20) [events removeObjectAtIndex:0];
-        [self saveSettings];
+        SMSaveSettings();
     }
 }
 
-- (NSMutableDictionary *)pageFor:(WKWebView *)wv {
+static NSMutableDictionary *SMPageFor(WKWebView *wv) {
     if (!wv) return nil;
-    NSMutableDictionary *p = [self.pages objectForKey:wv];
-    if (!p) { p = [NSMutableDictionary dictionary]; [self.pages setObject:p forKey:wv]; }
+    NSMutableDictionary *p = [gPages objectForKey:wv];
+    if (!p) { p = [NSMutableDictionary dictionary]; [gPages setObject:p forKey:wv]; }
     return p;
 }
 
-- (void)userContentController:(WKUserContentController *)ucc
-      didReceiveScriptMessage:(WKScriptMessage *)message
-                 replyHandler:(void (^)(id reply, NSString *error))replyHandler {
+#pragma mark - Script message handler (C implementation)
+
+static void SMHandleScriptMessage(id self, SEL _cmd,
+                                  WKUserContentController *ucc,
+                                  WKScriptMessage *message,
+                                  void (^replyHandler)(id reply, NSString *errorMessage)) {
+    (void)self;
+    (void)_cmd;
+    (void)ucc;
     NSDictionary *body = [message.body isKindOfClass:[NSDictionary class]] ? message.body : nil;
     NSString *op = [body[@"op"] isKindOfClass:[NSString class]] ? body[@"op"] : nil;
 
     NSString *h = [body[@"host"] isKindOfClass:[NSString class]] ? body[@"host"] : nil;
     if ([op isEqualToString:@"beat"]) {
-        NSMutableDictionary *p = [self pageFor:message.webView];
+        NSMutableDictionary *p = SMPageFor(message.webView);
         if (message.frameInfo.isMainFrame && p) {
             if (h && ![h isEqualToString:p[@"host"]]) { [p removeObjectForKey:@"stages"]; [p removeObjectForKey:@"lastDone"]; p[@"reported"] = @NO; }
             p[@"host"] = h ?: @"";
@@ -224,7 +203,7 @@ static BOOL SMIsSiteScript(NSString *stage) {
         return;
     }
     if ([op isEqualToString:@"stage"]) {
-        NSMutableDictionary *p = [self pageFor:message.webView];
+        NSMutableDictionary *p = SMPageFor(message.webView);
         NSString *name = [body[@"name"] isKindOfClass:[NSString class]] ? body[@"name"] : @"?";
         NSMutableArray *stages = p[@"stages"];
         if (!stages) { stages = [NSMutableArray array]; p[@"stages"] = stages; }
@@ -241,16 +220,16 @@ static BOOL SMIsSiteScript(NSString *stage) {
         return;
     }
     if ([op isEqualToString:@"bye"]) {
-        if (message.frameInfo.isMainFrame) [self pageFor:message.webView][@"bye"] = @YES;
+        if (message.frameInfo.isMainFrame) SMPageFor(message.webView)[@"bye"] = @YES;
         replyHandler(@YES, nil);
         return;
     }
     if ([op isEqualToString:@"cfg"]) {
-        NSNumber *lvl = h ? self.settings[@"safe"][h] : nil;
-        NSString *why = h ? self.settings[@"reasons"][h] : nil;
+        NSNumber *lvl = h ? gSettings[@"safe"][h] : nil;
+        NSString *why = h ? gSettings[@"reasons"][h] : nil;
         // Per-site browser ID: switch this tab's ID if it doesn't match the
         // site's setting, then ask the page to reload once with the right one.
-        BOOL wantReal = h ? [self.settings[@"realUA"][h] boolValue] : NO;
+        BOOL wantReal = h ? [gSettings[@"realUA"][h] boolValue] : NO;
         BOOL reload = NO;
         WKWebView *wv = message.webView;
         if (wv && message.frameInfo.isMainFrame) {
@@ -266,9 +245,9 @@ static BOOL SMIsSiteScript(NSString *stage) {
     }
     if ([op isEqualToString:@"setua"]) {
         if (h.length) {
-            if ([body[@"real"] boolValue]) self.settings[@"realUA"][h] = @YES;
-            else [self.settings[@"realUA"] removeObjectForKey:h];
-            [self saveSettings];
+            if ([body[@"real"] boolValue]) gSettings[@"realUA"][h] = @YES;
+            else [gSettings[@"realUA"] removeObjectForKey:h];
+            SMSaveSettings();
         }
         replyHandler(@YES, nil);
         return;
@@ -276,9 +255,9 @@ static BOOL SMIsSiteScript(NSString *stage) {
     if ([op isEqualToString:@"setsafe"]) {
         NSInteger lvl = MAX(0, MIN(4, [body[@"level"] integerValue]));
         if (h.length) {
-            if (lvl == 0) { [self.settings[@"safe"] removeObjectForKey:h]; [self.settings[@"reasons"] removeObjectForKey:h]; }
-            else { self.settings[@"safe"][h] = @(lvl); self.settings[@"reasons"][h] = @"set by hand"; }
-            [self saveSettings];
+            if (lvl == 0) { [gSettings[@"safe"] removeObjectForKey:h]; [gSettings[@"reasons"] removeObjectForKey:h]; }
+            else { gSettings[@"safe"][h] = @(lvl); gSettings[@"reasons"][h] = @"set by hand"; }
+            SMSaveSettings();
         }
         replyHandler(@YES, nil);
         return;
@@ -290,7 +269,7 @@ static BOOL SMIsSiteScript(NSString *stage) {
         return;
     }
     if ([op isEqualToString:@"events"]) {
-        replyHandler(self.settings[@"events"] ?: @[], nil);
+        replyHandler(gSettings[@"events"] ?: @[], nil);
         return;
     }
 
@@ -315,14 +294,14 @@ static BOOL SMIsSiteScript(NSString *stage) {
 
     if ([op isEqualToString:@"put"]) {
         NSString *data = [body[@"data"] isKindOfClass:[NSString class]] ? body[@"data"] : nil;
-        if (data && data.length < kSMMaxBytes * 2) [self store:data key:key url:url];
+        if (data && data.length < kSMMaxBytes * 2) SMStore(data, key, url);
         replyHandler(@YES, nil);
         return;
     }
 
     if (![op isEqualToString:@"get"]) { replyHandler(nil, @"bad op"); return; }
 
-    NSString *cached = [self cachedForKey:key url:url];
+    NSString *cached = SMCachedForKey(key, url);
     if (cached) { replyHandler(@{ @"data": cached }, nil); return; }
 
     BOOL wantJS = [kind isEqualToString:@"js"] || [kind isEqualToString:@"jsraw"] || [kind isEqualToString:@"cjs"];
@@ -337,7 +316,7 @@ static BOOL SMIsSiteScript(NSString *stage) {
     }
 
     void (^reply)(id, NSString *) = [replyHandler copy];
-    [[self.session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [[gSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSString *text = nil;
         NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
         NSString *mime = resp.MIMEType.lowercaseString ?: @"";
@@ -358,7 +337,86 @@ static BOOL SMIsSiteScript(NSString *stage) {
     }] resume];
 }
 
-@end
+#pragma mark - Runtime-created handler class
+
+// Builds the WKScriptMessageHandlerWithReply class at runtime instead of
+// declaring it with @interface/@implementation. This is what keeps the dylib's
+// arm64e slice loadable on iOS 15: there is no __objc_classlist entry whose
+// isa/superclass would need an authenticated linker rebase.
+static Class SMHandlerClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class created = objc_allocateClassPair([NSObject class], "SMCSSHandler", 0);
+        if (!created) return;
+        Protocol *proto = @protocol(WKScriptMessageHandlerWithReply);
+        class_addProtocol(created, proto);
+        SEL sel = @selector(userContentController:didReceiveScriptMessage:replyHandler:);
+        struct objc_method_description desc = protocol_getMethodDescription(proto, sel, YES, YES);
+        const char *types = desc.types ?: "v@:@@@?";
+        class_addMethod(created, sel, (IMP)SMHandleScriptMessage, types);
+        objc_registerClassPair(created);
+        cls = created;
+    });
+    return cls;
+}
+
+static void SMInitState(void) {
+    gCache = [NSCache new];
+    gCache.totalCostLimit = 80 * 1024 * 1024;
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    cfg.timeoutIntervalForRequest = 25;
+    cfg.HTTPMaximumConnectionsPerHost = 8;
+    cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:30 * 1024 * 1024 diskCapacity:0 diskPath:nil];
+    gSession = [NSURLSession sessionWithConfiguration:cfg];
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (caches) {
+        // Rewrites saved by older versions are not reused: bump kSMCacheVer
+        // whenever the CSS/JS rewriter changes its output.
+        static const int kSMCacheVer = 8;
+        for (int v = 1; v < kSMCacheVer; v++)
+            [[NSFileManager defaultManager] removeItemAtPath:[caches stringByAppendingPathComponent:[NSString stringWithFormat:@"SafariModernizer-v%d", v]] error:nil];
+        gDiskDir = [caches stringByAppendingPathComponent:[NSString stringWithFormat:@"SafariModernizer-v%d", kSMCacheVer]];
+        [[NSFileManager defaultManager] createDirectoryAtPath:gDiskDir withIntermediateDirectories:YES attributes:nil error:nil];
+        gSettingsPath = [caches stringByAppendingPathComponent:@"SafariModernizer-settings.plist"];
+    }
+    NSDictionary *saved = gSettingsPath ? [NSDictionary dictionaryWithContentsOfFile:gSettingsPath] : nil;
+    // Settings v2: modes set automatically by 1.8.0 were often wrong
+    // (it lowered sites for freezes in the site's own code), so start fresh.
+    if ([saved[@"ver"] integerValue] != 2) saved = nil;
+    gSettings = [NSMutableDictionary dictionary];
+    gSettings[@"safe"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"safe"] ?: @{}];
+    gSettings[@"reasons"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"reasons"] ?: @{}];
+    gSettings[@"events"] = [NSMutableArray arrayWithArray:saved[@"events"] ?: @[]];
+    gSettings[@"realUA"] = [NSMutableDictionary dictionaryWithDictionary:saved[@"realUA"] ?: @{}];
+    gSettings[@"ver"] = @2;
+    gPages = [NSMapTable weakToStrongObjectsMapTable];
+    // Capturing a local object keeps these blocks non-global (a global block's
+    // isa would be another linker-rebased pointer on arm64e).
+    __weak id weakHandler = gHandler;
+    gWatchdog = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) {
+        (void)weakHandler;
+        SMCheckFrozen();
+    }];
+    // Coming back to Safari: page timers were paused, so don't count that as a freeze
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)weakHandler;
+        SMResetBeats();
+    }];
+}
+
+static id SMSharedHandler(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = SMHandlerClass();
+        gHandler = cls ? [[cls alloc] init] : nil;
+        SMInitState();
+    });
+    return gHandler;
+}
 
 #pragma mark - Injection
 
@@ -386,8 +444,10 @@ static void SMAddScripts(WKUserContentController *ucc) {
 }
 
 static void SMAddHandler(WKUserContentController *ucc) {
+    id handler = SMSharedHandler();
+    if (!handler) return;
     @try {
-        [ucc addScriptMessageHandlerWithReply:[SMCSSHandler shared]
+        [ucc addScriptMessageHandlerWithReply:handler
                                  contentWorld:WKContentWorld.pageWorld
                                          name:kSMHandlerName];
     } @catch (NSException *e) {

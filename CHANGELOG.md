@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2 (2026-11-26)
+
+- Fixed Safari crashing on launch on iOS 15 with Dopamine roothide (issue #1). The crash was in `libobjc`'s `readClass()` before `main()`: on arm64e the open-source linker leaves the `isa`/`superclass` pointers of a compile-time Objective-C class unsigned, so pointer authentication fails with `EXC_BAD_ACCESS`/`SIGBUS` while dyld maps the tweak. `SMCSSHandler` is now created at runtime with `objc_allocateClassPair()` and its state lives in file-static variables, so the dylib no longer has an `__objc_classlist` entry. Behaviour is unchanged.
+- The Makefile now fails the build if `Tweak.x` declares a compile-time Objective-C class, so this cannot come back.
+
 ## 1.0.1 (2026-10-02)
 
 - Install is now limited to iOS 15. On iOS 16, 1.0.0 made Safari crash on launch, so package managers will no longer offer it there. iOS 16 support may come later.
