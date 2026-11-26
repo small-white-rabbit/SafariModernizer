@@ -85,6 +85,15 @@ export THEOS=~/theos
 
 The packages land in `tweak/packages/`.
 
+### Building with GitHub Actions
+
+You can also build without a local Mac: the **Build packages** workflow compiles on a macOS runner using the iPhoneOS SDK from that runner's own Xcode. Apple's SDK is not redistributable, so no SDK is stored in this repository.
+
+- Open **Actions → Build packages → Run workflow** to build from any branch. The three `.deb` files are attached as the `SafariModernizer-debs` artifact (kept for 30 days).
+- Push a tag like `v1.0.2` that matches `Version:` in `tweak/control` to publish the packages to a GitHub Release automatically.
+
+The workflow verifies that the dylib contains both `arm64` and `arm64e` slices and that the arm64e slice has no compile-time Objective-C class — that class would bring back the iOS 15 startup crash described in issue #1. If a newer Xcode SDK triggers Theos' default `-Werror`, tick **allow_warnings** when starting the workflow.
+
 ### Project layout
 
 | Folder | What's in it |

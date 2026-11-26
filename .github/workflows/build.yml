@@ -1,0 +1,155 @@
+name: Build packages
+
+# Builds the three .deb packages (rootful / rootless / roothide) on a macOS
+# runner. Apple does not allow redistributing the iPhoneOS SDK, so the SDK is
+# taken from the runner's own Xcode installation - nothing is committed here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_warnings:
+        description: 'Set GO_EASY_ON_ME=1 to bypass Theos default -Werror (useful with newer SDKs)'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build .deb packages
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun clang --version
+          make --version
+
+      - name: Install build dependencies
+        run: |
+          brew install ldid dpkg xz make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Provide the iPhoneOS SDK expected by Makefile
+        # tweak/Makefile uses TARGET := iphone:clang:14.5:15.0, so Theos looks
+        # for $THEOS/sdks/iPhoneOS14.5.sdk. macOS runners only ship newer Xcode
+        # SDKs (iOS 18.x), so expose Xcode's own SDK under the expected name.
+        # The guard fails loudly if the Makefile target ever changes.
+        run: |
+          grep -q 'iphone:clang:14.5:15.0' tweak/Makefile || {
+            echo "::error::Makefile TARGET changed; update the SDK symlink name in this workflow."
+            exit 1
+          }
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$THEOS/sdks"
+          ln -sfn "$SDK" "$THEOS/sdks/iPhoneOS14.5.sdk"
+          ls -l "$THEOS/sdks/"
+          test -d "$THEOS/sdks/iPhoneOS14.5.sdk/usr/include" || {
+            echo "::error::iPhoneOS SDK symlink is not usable."
+            exit 1
+          }
+
+      - name: Check tag matches control version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V=$(sed -n 's/^Version: //p' tweak/control)
+          T=${GITHUB_REF_NAME#v}
+          echo "control Version = $V, tag = $T"
+          test "$V" = "$T" || {
+            echo "::error::Tag $T does not match control Version $V."
+            exit 1
+          }
+
+      - name: Build (npm + Theos + 3 packages)
+        env:
+          GO_EASY_ON_ME: ${{ inputs.allow_warnings && '1' || '' }}
+        run: ./build.sh
+
+      - name: Verify packages
+        run: |
+          cd tweak
+          ls -lh packages/
+          COUNT=0
+          for f in packages/*.deb; do
+            if [ -e "$f" ]; then COUNT=$((COUNT + 1)); fi
+          done
+          test "$COUNT" = 3 || {
+            echo "::error::Expected 3 .deb packages, found $COUNT."
+            exit 1
+          }
+          V=$(sed -n 's/^Version: //p' control)
+          P=$(sed -n 's/^Package: //p' control)
+          W=$(mktemp -d)
+          dpkg-deb -x "packages/${P}_${V}_iphoneos-arm64.deb" "$W"
+          DYLIB="$W/var/jb/Library/MobileSubstrate/DynamicLibraries/SafariModernizer.dylib"
+          if [ ! -f "$DYLIB" ]; then
+            DYLIB=$(find "$W" -name 'SafariModernizer.dylib' -print | sed -n '1p')
+          fi
+          test -f "$DYLIB" || {
+            echo "::error::SafariModernizer.dylib not found in the rootless package."
+            exit 1
+          }
+          ARCHS=$(lipo -archs "$DYLIB")
+          echo "dylib architectures: $ARCHS"
+          case " $ARCHS " in
+            *" arm64 "*)  ;;
+            *) echo "::error::arm64 slice missing."; exit 1 ;;
+          esac
+          case " $ARCHS " in
+            *" arm64e "*) ;;
+            *) echo "::error::arm64e slice missing."; exit 1 ;;
+          esac
+          # Regression guard for issue #1: a compile-time ObjC class in the
+          # arm64e slice makes libobjc's readClass() fail ptrauth on iOS 15.
+          OTOOL_OUT=$(otool -arch arm64e -l "$DYLIB")
+          CLASS_SIZE=$(printf '%s\n' "$OTOOL_OUT" | awk '/sectname __objc_classlist/{f=1} f && /^ *size / && !done {print $2; done=1}')
+          if [ -n "$CLASS_SIZE" ] && [ $((CLASS_SIZE)) -gt 0 ]; then
+            echo "::error::__objc_classlist is non-empty ($CLASS_SIZE): a compile-time ObjC class would crash Safari on iOS 15."
+            exit 1
+          fi
+          echo "OK: no compile-time ObjC class in the arm64e slice."
+          rm -rf "$W"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafariModernizer-debs
+          path: tweak/packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tweak/packages/*.deb
+          generate_release_notes: true
+          fail_on_unmatched_files: true
