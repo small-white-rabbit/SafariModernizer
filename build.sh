@@ -10,4 +10,4 @@ npm test
 cd "$ROOT/tweak"
 python3 embed.py ../web/polyfill.min.js polyfill.h polyfill_js
 python3 embed.py ../web/smfix.min.js smfix.h smfix_js
-./build-all.sh
+sh ./build-all.sh

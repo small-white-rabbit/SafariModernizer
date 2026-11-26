@@ -91,7 +91,7 @@ jobs:
       - name: Build (npm + Theos + 3 packages)
         env:
           GO_EASY_ON_ME: ${{ inputs.allow_warnings && '1' || '' }}
-        run: ./build.sh
+        run: sh ./build.sh
 
       - name: Verify packages
         run: |
