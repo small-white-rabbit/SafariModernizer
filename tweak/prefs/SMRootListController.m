@@ -21,6 +21,37 @@
 // Casting a function pointer through void * keeps -Wcast-function-type quiet.
 #define SM_IMP (IMP)(void *)
 
+// PSListController and PSSpecifier come from the Preferences framework, which
+// exists inside the Preferences app but not as a linkable framework in the
+// public SDK / a stock Theos install (only its headers are available). Looking
+// the classes up by name at runtime avoids a link-time -framework Preferences
+// dependency; they are always loaded by the host app that loads this bundle.
+static Class SMPSListControllerClass(void) {
+    return objc_getClass("PSListController");
+}
+
+static Class SMPSSpecifierClass(void) {
+    return objc_getClass("PSSpecifier");
+}
+
+static id SMCallClassMethod1(Class cls, SEL sel, id a1) {
+    if (!cls) return nil;
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return nil;
+    IMP imp = method_getImplementation(m);
+    return ((id (*)(id, SEL, id))(void *)imp)(cls, sel, a1);
+}
+
+static PSSpecifier *SMPSSpecifierMake(NSString *name, id target, SEL set, SEL get, Class detail, NSInteger cell, Class edit) {
+    Class cls = SMPSSpecifierClass();
+    if (!cls) return nil;
+    SEL sel = @selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:);
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return nil;
+    IMP imp = method_getImplementation(m);
+    return ((id (*)(id, SEL, id, id, SEL, SEL, id, NSInteger, id))(void *)imp)(cls, sel, name, target, set, get, detail, cell, edit);
+}
+
 static void SMPost(void) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(SM_NOTIFY_PREFS), NULL, NULL, YES);
 }
@@ -122,7 +153,7 @@ static NSInteger SMBaseTableViewStyle(id self, SEL _cmd) {
 }
 
 static void SMBaseViewDidLoad(id self, SEL _cmd) {
-    SMCallSuperVoid0(self, [PSListController class], _cmd);
+    SMCallSuperVoid0(self, SMPSListControllerClass(), _cmd);
     PSListController *me = (PSListController *)self;
     me.table.backgroundColor = SMPageColor();
     me.table.separatorColor = SMEdgeColor();
@@ -130,20 +161,20 @@ static void SMBaseViewDidLoad(id self, SEL _cmd) {
 }
 
 static void SMBaseViewWillAppear(id self, SEL _cmd, BOOL animated) {
-    SMCallSuperVoidB(self, [PSListController class], _cmd, animated);
+    SMCallSuperVoidB(self, SMPSListControllerClass(), _cmd, animated);
     UIViewController *me = (UIViewController *)self;
     me.navigationController.navigationBar.tintColor = SMAccent();
     me.view.tintColor = SMAccent();
 }
 
 static void SMBaseViewWillDisappear(id self, SEL _cmd, BOOL animated) {
-    SMCallSuperVoidB(self, [PSListController class], _cmd, animated);
+    SMCallSuperVoidB(self, SMPSListControllerClass(), _cmd, animated);
     UIViewController *me = (UIViewController *)self;
     me.navigationController.navigationBar.tintColor = nil;
 }
 
 static UITableViewCell *SMBaseCellForRow(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
-    IMP imp = class_getMethodImplementation([PSListController class], _cmd);
+    IMP imp = class_getMethodImplementation(SMPSListControllerClass(), _cmd);
     if (!imp) return nil;
     UITableViewCell *cell = ((UITableViewCell *(*)(id, SEL, UITableView *, NSIndexPath *))(void *)imp)(self, _cmd, tv, ip);
     if (!cell) return nil;
@@ -317,14 +348,14 @@ static NSArray *SMSitesSpecifiers(id self, SEL _cmd) {
     NSMutableArray *sites = SMSitesLoad();
     objc_setAssociatedObject(self, kSMSitesArrayKey, sites, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSMutableArray *list = [NSMutableArray array];
-    PSSpecifier *head = [PSSpecifier groupSpecifierWithName:@"Sites to modernize"];
+    PSSpecifier *head = SMCallClassMethod1(SMPSSpecifierClass(), @selector(groupSpecifierWithName:), @"Sites to modernize");
     [head setProperty:(sites.count
         ? @"Only used when \"Apply to\" is set to \"Only my sites\". An entry such as example.com also covers www.example.com and its other subdomains. Swipe to remove."
         : @"No sites yet. Tap + to add one, for example reddit.com. Only used when \"Apply to\" is set to \"Only my sites\".")
         forKey:@"footerText"];
     [list addObject:head];
     for (NSString *s in sites) {
-        PSSpecifier *sp = [PSSpecifier preferenceSpecifierNamed:s target:self set:nil get:nil detail:nil cell:PSStaticTextCell edit:nil];
+        PSSpecifier *sp = SMPSSpecifierMake(s, self, NULL, NULL, Nil, PSStaticTextCell, Nil);
         [sp setProperty:s forKey:@"site"];
         [list addObject:sp];
     }
@@ -399,7 +430,9 @@ static void SMSitesCommit(id self, SEL _cmd, UITableView *tv, UITableViewCellEdi
 __attribute__((constructor)) static void SMRegisterPrefsClasses(void) {
     SMRegisterStyleClasses();
 
-    Class base = objc_allocateClassPair([PSListController class], "SMBaseController", 0);
+    Class psBase = SMPSListControllerClass();
+    if (!psBase) return;
+    Class base = objc_allocateClassPair(psBase, "SMBaseController", 0);
     if (!base) return;
     class_addMethod(base, @selector(tableViewStyle), SM_IMP SMBaseTableViewStyle, "q@:");
     class_addMethod(base, @selector(viewDidLoad), SM_IMP SMBaseViewDidLoad, "v@:");

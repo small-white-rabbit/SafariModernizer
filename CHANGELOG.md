@@ -7,6 +7,7 @@ Brings in upstream 2.0.0 (new Settings pane, iOS 16 and 17 support, claude.ai an
 - Kept the iOS 15 startup crash fix from 1.0.2 for the new code: both `SMCSSHandler` and the new native gesture helper `SMHoldHandler` are created at runtime with `objc_allocateClassPair()`, and their state lives in file-static variables. `Tweak.x` still emits no compile-time Objective-C class.
 - Fixed Settings > SafariModernizer crashing on iOS 15: the preference bundle's classes (`SMBaseController`, `SMRootListController`, `SMSitesController`, `SMDotGrid`, `SMBannerView`) had the same unsigned `isa`/`superclass` pointers in the arm64e slice, so Preferences died in `readClass()` while loading the bundle. They are now created at runtime too, and the bundle no longer has an `__objc_classlist` entry.
 - `tweak/prefs/Makefile` fails the build if an `@implementation` is added to the Settings pane, and the GitHub Actions workflow checks the preference bundle as well as the tweak dylib for compile-time Objective-C classes.
+- The Settings bundle no longer links `-framework Preferences` (that binary is not in the public SDK or a stock Theos install, which made the build fail with `ld: framework 'Preferences' not found`). `PSListController` and `PSSpecifier` are looked up with `objc_getClass()` at runtime instead.
 - Includes everything from 2.0.0 below.
 
 ## 2.0.0

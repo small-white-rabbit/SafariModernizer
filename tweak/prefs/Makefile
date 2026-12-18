@@ -17,7 +17,12 @@ BUNDLE_NAME = SafariModernizerPrefs
 SafariModernizerPrefs_FILES = SMRootListController.m SMStyle.m
 SafariModernizerPrefs_CFLAGS = -fobjc-arc -I..
 SafariModernizerPrefs_FRAMEWORKS = UIKit
-SafariModernizerPrefs_PRIVATE_FRAMEWORKS = Preferences
+# Do NOT add "SafariModernizerPrefs_PRIVATE_FRAMEWORKS = Preferences": the
+# Preferences binary is not part of the public iOS SDK or a stock Theos
+# install, so linking -framework Preferences fails with
+# "framework 'Preferences' not found". SMRootListController.m looks
+# PSListController and PSSpecifier up with objc_getClass() at runtime instead
+# (the Preferences app always has them loaded); only its headers are needed.
 SafariModernizerPrefs_INSTALL_PATH = /Library/PreferenceBundles
 
 include $(THEOS_MAKE_PATH)/bundle.mk
