@@ -136,6 +136,33 @@ jobs:
             exit 1
           fi
           echo "OK: no compile-time ObjC class in the arm64e slice."
+          PREF="$W/var/jb/Library/PreferenceBundles/SafariModernizerPrefs.bundle/SafariModernizerPrefs"
+          if [ ! -f "$PREF" ]; then
+            PREF=$(find "$W" -name 'SafariModernizerPrefs' -type f -print | sed -n '1p')
+          fi
+          test -f "$PREF" || {
+            echo "::error::SafariModernizerPrefs executable not found in the rootless package."
+            exit 1
+          }
+          PARCHS=$(lipo -archs "$PREF")
+          echo "prefs bundle architectures: $PARCHS"
+          case " $PARCHS " in
+            *" arm64 "*)  ;;
+            *) echo "::error::prefs bundle arm64 slice missing."; exit 1 ;;
+          esac
+          case " $PARCHS " in
+            *" arm64e "*) ;;
+            *) echo "::error::prefs bundle arm64e slice missing."; exit 1 ;;
+          esac
+          # Regression guard for the Settings pane crash on iOS 15: the same
+          # unsigned class pointers make Preferences die in readClass() on dlopen.
+          OTOOL_PREFS=$(otool -arch arm64e -l "$PREF")
+          PREF_CLASS_SIZE=$(printf '%s\n' "$OTOOL_PREFS" | awk '/sectname __objc_classlist/{f=1} f && /^ *size / && !done {print $2; done=1}')
+          if [ -n "$PREF_CLASS_SIZE" ] && [ $((PREF_CLASS_SIZE)) -gt 0 ]; then
+            echo "::error::prefs bundle __objc_classlist is non-empty ($PREF_CLASS_SIZE): a compile-time ObjC class would crash Settings on iOS 15."
+            exit 1
+          fi
+          echo "OK: no compile-time ObjC class in the prefs arm64e slice."
           rm -rf "$W"
 
       - name: Upload packages

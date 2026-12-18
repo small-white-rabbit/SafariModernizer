@@ -1,11 +1,15 @@
-Fixes the Safari startup crash on Dopamine roothide with iOS 15 (issue #1).
+SafariModernizer 2.0.1: upstream 2.0.0 (Settings pane, iOS 16/17 support, claude.ai and x.com fixes) with the iOS 15 crash fixes kept.
 
-What's new
-- Safari no longer crashes immediately on launch right after installing on Dopamine roothide
-- The tweak creates its handler at runtime instead of declaring a compile-time Objective-C class, so the arm64e slice loads cleanly on iOS 15
-- Page fixes, per-site settings, the cache and the log panel are unchanged
+What's new in 2.0.0
+- New Settings pane (Settings > SafariModernizer): enable switch, default mode, browser ID (Modern, Safari 26, real, custom; phone or desktop), per-browser and per-fix switches, log options, freeze and crash protection, reset and clear-cache buttons, and a "My sites" list with an "Only my sites" mode
+- iOS 16 and iOS 17 support; the page scripts only fix what Safari is missing
+- claude.ai works on iOS 15 (chats, old chats, projects and Google sign-in)
+- x.com shows its bottom bar and compose button; ChatGPT header and shortcuts fixed
+- Faster loading of pages that need rewriting; richer page log
 
-If Safari still crashes on launch, you are on 1.0.1 or older - install 1.0.2 and respring.
+iOS 15 crash fixes kept in 2.0.1
+- Safari startup crash on Dopamine roothide (issue #1): both the message handler and the new two-finger-hold gesture helper are created at runtime, so the arm64e slice has no compile-time Objective-C class
+- Settings > SafariModernizer crash on iOS 15: the Settings pane's controllers and views are created at runtime as well, so the bundle also loads cleanly on iOS 15 arm64e
 
 Which file to install
 - Rootless (Dopamine, palera1n rootless): iphoneos-arm64.deb
@@ -13,10 +17,5 @@ Which file to install
 - Rootful (checkra1n, palera1n rootful): iphoneos-arm.deb
 
 Open the file in Sileo, Zebra or Filza, install it, then respring.
-
-Known limits
-- iOS 16 and newer are not supported yet. The package only installs on iOS 15; if you have 1.0.0 installed on iOS 16, remove it.
-- Some sign-in pages (for example "Continue with Google" on other sites) use anti-bot checks that don't pass on iOS 15. Use another sign-in method there.
-- Very heavy web apps can load slower than on a newer iPhone.
 
 Found a broken site? Open an issue with the page address, the log from the panel (tap Copy), your iOS version and jailbreak.
