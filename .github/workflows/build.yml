@@ -7,6 +7,10 @@ name: Build packages
 on:
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: 'On main: also publish GitHub Release v<Version in tweak/control> with the packages'
+        type: boolean
+        default: true
       allow_warnings:
         description: 'Set GO_EASY_ON_ME=1 to bypass Theos default -Werror (useful with newer SDKs)'
         type: boolean
@@ -173,15 +177,26 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # A pushed v* tag publishes the release; a manual run on main does too
+      # (publish_release is on by default, uncheck it to only get the artifact).
       - name: Compute release version
         id: release_ver
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main')
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V=$(sed -n 's/^Version: //p' tweak/control)
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "release version: v$V"
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.release_ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: SafariModernizer ${{ steps.release_ver.outputs.version }}
           body_path: .github/RELEASE_NOTES.md
           files: tweak/packages/*.deb

@@ -105,8 +105,9 @@ The icon is drawn by `art/make_icon.py` (needs `pip install cairocffi pillow`); 
 
 You can also build without a local Mac: the **Build packages** workflow compiles on a macOS runner using the iPhoneOS SDK from that runner's own Xcode. Apple's SDK is not redistributable, so no SDK is stored in this repository.
 
-- Open **Actions → Build packages → Run workflow** to build from any branch. The three `.deb` files are attached as the `SafariModernizer-debs` artifact (kept for 30 days).
-- Push a tag like `v2.0.1` that matches `Version:` in `tweak/control` to publish the packages to a GitHub Release automatically.
+- Open **Actions → Build packages → Run workflow** on `main` to build and publish: it attaches the three `.deb` files as the `SafariModernizer-debs` artifact (kept for 30 days) and publishes the GitHub Release `v<Version in tweak/control>`. Untick **publish_release** to only build the artifact (also useful on other branches).
+- Pushing a tag like `v2.0.1` that matches `Version:` in `tweak/control` publishes the same Release automatically.
+- GitHub's free macOS runners can stay queued for a while at busy times; a queued run starts by itself when a runner frees up, so there is no need to cancel and retry.
 
 The workflow verifies that the tweak dylib and the Settings bundle both contain `arm64` and `arm64e` slices, and that their arm64e slices have no compile-time Objective-C class — such a class would bring back the iOS 15 startup crash (issue #1) or the Settings pane crash. If a newer Xcode SDK triggers Theos' default `-Werror`, tick **allow_warnings** when starting the workflow.
 
